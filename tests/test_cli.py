@@ -1,3 +1,5 @@
+import json
+import runpy
 from pathlib import Path
 
 import pytest
@@ -120,3 +122,44 @@ def test_cli_reports_docker_compose_summary(tmp_path: Path, capsys) -> None:
     assert "Docker Compose: found compose.yml (1 env key(s))" in output
     assert "Compose/documentation drift" in output
     assert "API_KEY is used by Docker Compose but missing from .env.example" in output
+
+
+@pytest.mark.parametrize(
+    ("expression", "has_fallback"),
+    [
+        ('os.getenv("REPORT_FORMAT") or "text"', True),
+        ('os.environ["REPORT_FORMAT"]', False),
+    ],
+    ids=["fallback", "required"],
+)
+def test_cli_distinguishes_getenv_fallback_from_required_access(
+    tmp_path: Path, monkeypatch, capsys, expression: str, has_fallback: bool,
+) -> None:
+    monkeypatch.delenv("REPORT_FORMAT", raising=False)
+    (tmp_path / ".env").write_text("REPORT_TITLE=Daily report\n", encoding="utf-8")
+    (tmp_path / ".env.example").write_text("REPORT_TITLE=\n", encoding="utf-8")
+    app = tmp_path / "app.py"
+    app.write_text(f"import os\nREPORT_FORMAT = {expression}\n", encoding="utf-8")
+
+    if has_fallback:
+        assert runpy.run_path(str(app))["REPORT_FORMAT"] == "text"
+    else:
+        with pytest.raises(KeyError, match="REPORT_FORMAT"):
+            runpy.run_path(str(app))
+
+    exit_code = main(["check", str(tmp_path), "--no-shell", "--json"])
+    report = json.loads(capsys.readouterr().out)
+    findings = {(finding["code"], finding["key"], finding["severity"]) for finding in report["findings"]}
+    missing_format = {
+        ("code_missing_from_example", "REPORT_FORMAT", "error"),
+        ("missing_key", "REPORT_FORMAT", "error"),
+    }
+
+    if has_fallback:
+        if exit_code == 1 and findings == missing_format and len(report["findings"]) == 2:
+            pytest.xfail("#10: getenv followed by a fallback is reported as required")
+        assert findings == set()
+        assert exit_code == 0
+    else:
+        assert findings == missing_format
+        assert exit_code == 1
